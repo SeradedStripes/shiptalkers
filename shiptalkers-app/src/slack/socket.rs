@@ -747,7 +747,7 @@ async fn handle_message(
     let user_page_url = format!(
         "{}/stats/{}",
         base_url.trim_end_matches('/'),
-        ship_talkers_lib::base36::encode(user.as_bytes())
+        crate::base36::encode(user.as_bytes())
     );
     if let Err(e) = upload_image(
         client,
@@ -844,7 +844,7 @@ async fn query_slack_seconds(pool: &sqlx::PgPool, user: &str, range: &TimeRange)
 
     let mut session_query =
         sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(session_sql.as_str()));
-    session_query = session_query.bind(ship_talkers_lib::base36::encode(user.as_bytes()));
+    session_query = session_query.bind(crate::base36::encode(user.as_bytes()));
     if let Some(start_ts) = range.start_ts() {
         session_query = session_query.bind(start_ts);
     }

@@ -1,6 +1,7 @@
-use ship_talkers::{db, settings, slack, website};
+use ship_talkers::{db, scraper, settings, slack, website};
 
 use dotenvy::dotenv;
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -27,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = settings.get("DATABASE_URL");
     let pool = if database_url.is_empty() {
         tracing::warn!(
-            "DATABASE_URL not set, starting without a database; stats pages and sign-in need one"
+            "DATABASE_URL not set, starting without a database; stats pages, sign-in, and scraping need one"
         );
         None
     } else {
@@ -51,17 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| std::sync::Arc::new(db::postgres_db::AuthDb::new(p.clone())));
 
     if let Some(pool) = &pool {
-        {
-            let pool_for_stats = pool.clone();
-            tokio::spawn(async move {
-                loop {
-                    if let Err(e) = db::refresh::refresh_page_stats(&pool_for_stats).await {
-                        tracing::warn!("Failed to refresh page stats: {}", e);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
-                }
-            });
-        }
+        spawn_stats_refresh(pool.clone());
+        spawn_hackatime_sync(pool.clone());
+        spawn_scraper(pool.clone(), settings.clone());
     }
 
     let has_app_tokens = !settings.get_list("SLACK_APP_TOKENS").is_empty();
@@ -94,6 +87,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+fn spawn_stats_refresh(pool: ship_talkers::sqlx::PgPool) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = db::refresh::refresh_page_stats(&pool).await {
+                tracing::warn!("Failed to refresh page stats: {}", e);
+            }
+            tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+        }
+    });
+}
+
+fn spawn_hackatime_sync(pool: ship_talkers::sqlx::PgPool) {
+    let http = reqwest::Client::new();
+    tokio::spawn(async move {
+        loop {
+            db::hackatime::resync_all(&pool, &http).await;
+            tokio::time::sleep(Duration::from_secs(1800)).await;
+        }
+    });
+}
+
+fn spawn_scraper(pool: ship_talkers::sqlx::PgPool, settings: settings::RuntimeSettings) {
+    let has_bot_tokens = !settings.get_list("SLACK_BOT_TOKENS").is_empty();
+    let has_scrape_tokens = has_bot_tokens || !settings.get_list("SLACK_USER_TOKENS").is_empty();
+    if !has_scrape_tokens {
+        tracing::warn!(
+            "No Slack tokens set (SLACK_BOT_TOKENS or SLACK_USER_TOKENS), \
+             skipping Slack scraping"
+        );
+        return;
+    }
+
+    let pool_for_scraper = pool.clone();
+    let settings_for_scraper = settings.clone();
+    tokio::spawn(async move {
+        if let Err(e) = scraper::run_scraper(pool_for_scraper, settings_for_scraper).await {
+            tracing::error!("Scraper error: {}", e);
+        }
+    });
+
+    let pool_for_incremental = pool.clone();
+    let settings_for_incremental = settings.clone();
+    tokio::spawn(async move {
+        loop {
+            scraper::scrape_incremental_messages(&settings_for_incremental, &pool_for_incremental)
+                .await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+
+    if has_bot_tokens {
+        tokio::spawn(async move {
+            loop {
+                let slack_pool = slack::SlackClientPool::new(
+                    settings.get_list("SLACK_BOT_TOKENS"),
+                    Duration::from_millis(settings.get_u64("SLACK_USER_SYNC_DELAY_MS")),
+                    settings.get_u64("SLACK_MAX_INFLIGHT") as usize,
+                );
+                let ok = scraper::sync_users(&slack_pool, &pool).await;
+                let wait = if ok { 7200 } else { 300 };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+        });
+    } else {
+        tracing::warn!("SLACK_BOT_TOKENS not set, Slack user sync disabled");
+    }
 }
 
 async fn shutdown_signal() {

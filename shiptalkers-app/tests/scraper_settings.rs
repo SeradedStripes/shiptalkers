@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ship_talkers_scraper::settings::RuntimeSettings;
+use ship_talkers::settings::RuntimeSettings;
 
 fn env(values: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let map: HashMap<String, String> = values

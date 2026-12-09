@@ -459,7 +459,7 @@ async fn load_user_stats(
     .map_err(|e| e.to_string())?
     .unwrap_or(0)
     .max(0) as u64;
-    let ship_talkers_id = ship_talkers_lib::base36::encode(slack_id.as_bytes());
+    let ship_talkers_id = crate::base36::encode(slack_id.as_bytes());
 
     let counts: Vec<(String, i64)> = if consented {
         sqlx::query_as(

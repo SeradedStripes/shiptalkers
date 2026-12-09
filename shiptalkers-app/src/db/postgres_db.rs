@@ -1,5 +1,7 @@
 use crate::sqlx;
 use crate::sqlx::PgPool;
+use crate::sqlx::Row;
+use std::collections::HashMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -8,11 +10,275 @@ use rand::rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-pub use ship_talkers_lib::db::{
-    BlacklistedChannelRow, SlackChannelRow, SlackUserRow, blacklist_channel, connect,
-    get_blacklisted_channel_ids, insert_new_channels_rows, migrate, placeholders,
-    unblacklist_channel, upsert_users,
-};
+pub const INSERT_CHUNK: usize = 5_000;
+
+#[derive(Debug, Clone)]
+pub struct SlackChannelRow {
+    pub channel_id: String,
+    pub name: String,
+    pub is_private: u8,
+    pub is_archived: u8,
+    pub num_members: u64,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlackUserRow {
+    pub user_id: String,
+    pub merged_name: String,
+    pub display_name: String,
+    pub real_name: String,
+    pub username: String,
+    pub email: String,
+    pub title: String,
+    pub status_text: String,
+    pub status_emoji: String,
+    pub tz: String,
+    pub tz_label: String,
+    pub locale: String,
+    pub pfp: String,
+    pub updated: u64,
+    pub is_bot: u8,
+    pub is_deleted: u8,
+    pub is_admin: u8,
+    pub is_owner: u8,
+    pub is_restricted: u8,
+    pub is_app_user: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlacklistedChannelRow {
+    pub slack_channel_id: String,
+    pub ship_talkers_id: String,
+    pub channel_name: String,
+}
+
+pub async fn get_blacklisted_channel_ids(
+    pool: &PgPool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    Ok(
+        sqlx::query_scalar("SELECT slack_channel_id FROM blacklisted_channels")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+pub async fn blacklist_channel(
+    pool: &PgPool,
+    slack_channel_id: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let ship_talkers_id = crate::base36::encode(slack_channel_id.as_bytes());
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO blacklisted_channels
+             (slack_channel_id, ship_talkers_id, channel_name)
+         SELECT $1, $2, COALESCE(name, '')
+         FROM slack_channels WHERE channel_id = $1
+         UNION ALL
+         SELECT $1, $2, ''
+         WHERE NOT EXISTS (SELECT 1 FROM slack_channels WHERE channel_id = $1)
+         ON CONFLICT (slack_channel_id) DO NOTHING",
+    )
+    .bind(slack_channel_id)
+    .bind(&ship_talkers_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM slack_reactions WHERE channel_id = $1")
+        .bind(slack_channel_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM slack_messages
+         WHERE channel_id = (SELECT internal_id FROM slack_channels WHERE channel_id = $1)",
+    )
+    .bind(slack_channel_id)
+    .execute(&mut *tx)
+    .await?;
+    for table in [
+        "thread_checkpoints",
+        "scrape_checkpoints",
+        "scraped_channels",
+    ] {
+        let query = format!("DELETE FROM {table} WHERE channel_id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+            .bind(slack_channel_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM channel_scores WHERE channel_id = $1")
+        .bind(slack_channel_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM slack_channels WHERE channel_id = $1")
+        .bind(slack_channel_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn unblacklist_channel(
+    pool: &PgPool,
+    slack_channel_id: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    sqlx::query("DELETE FROM blacklisted_channels WHERE slack_channel_id = $1")
+        .bind(slack_channel_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub fn placeholders(rows: usize, cols: usize) -> String {
+    (0..rows)
+        .map(|r| {
+            let inner: Vec<String> = ((r * cols + 1)..=(r * cols + cols))
+                .map(|c| format!("${c}"))
+                .collect();
+            format!("({})", inner.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub async fn connect(database_url: &str) -> Result<PgPool, Box<dyn std::error::Error>> {
+    let max_connections = std::env::var("DATABASE_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(3);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET TIME ZONE 'UTC'")
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect(database_url)
+        .await?;
+    Ok(pool)
+}
+
+pub async fn migrate(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::migrate!("./migrations").run(pool).await?;
+    Ok(())
+}
+
+pub async fn locators_for_slack_user(
+    pool: &PgPool,
+    slack_user_id: &str,
+) -> Result<Vec<(i32, i64)>, Box<dyn std::error::Error>> {
+    let ship_talkers_id = crate::base36::encode(slack_user_id.as_bytes());
+    Ok(sqlx::query_as(
+        "SELECT m.channel_id, m.message_ts
+         FROM slack_messages m
+         JOIN slack_identities i ON i.internal_id = m.identity_id
+         WHERE i.ship_talkers_id = $1
+         ORDER BY m.message_ts",
+    )
+    .bind(ship_talkers_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn insert_new_channels_rows(
+    pool: &PgPool,
+    channels: &[SlackChannelRow],
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let channels: Vec<&SlackChannelRow> = channels
+        .iter()
+        .filter(|channel| channel.is_private == 0)
+        .collect();
+    if channels.is_empty() {
+        return Ok(0);
+    }
+    let count = channels.len() as u64;
+    for chunk in channels.chunks(INSERT_CHUNK) {
+        let mut sql = String::from(
+            "INSERT INTO slack_channels (ship_talkers_id, channel_id, name, is_private, is_archived, num_members, created_at) VALUES ",
+        );
+        sql.push_str(&placeholders(chunk.len(), 7));
+        sql.push_str(
+            " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name, is_private = EXCLUDED.is_private, is_archived = EXCLUDED.is_archived, num_members = EXCLUDED.num_members, created_at = GREATEST(slack_channels.created_at, EXCLUDED.created_at)",
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for ch in chunk {
+            q = q
+                .bind(crate::base36::encode(ch.channel_id.as_bytes()))
+                .bind(&ch.channel_id)
+                .bind(&ch.name)
+                .bind(ch.is_private as i16)
+                .bind(ch.is_archived as i16)
+                .bind(ch.num_members as i64)
+                .bind(ch.created_at as i64);
+        }
+        q.execute(pool).await?;
+        sqlx::query(
+            "UPDATE blacklisted_channels b
+             SET channel_name = c.name
+             FROM slack_channels c
+             WHERE c.channel_id = b.slack_channel_id",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM slack_channels
+             WHERE channel_id IN (SELECT slack_channel_id FROM blacklisted_channels)",
+        )
+        .execute(pool)
+        .await?;
+    }
+    tracing::info!("Inserted {} new channels into Postgres", count);
+    Ok(count)
+}
+
+pub async fn upsert_users(
+    pool: &PgPool,
+    users: &[SlackUserRow],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if users.is_empty() {
+        return Ok(());
+    }
+    const USER_INSERT_CHUNK: usize = 3_000;
+    for chunk in users.chunks(USER_INSERT_CHUNK) {
+        let mut sql = String::from(
+            "INSERT INTO users (user_id, ship_talkers_id, merged_name, display_name, real_name, username, email, title, status_text, status_emoji, tz, tz_label, locale, pfp, updated, is_bot, is_deleted, is_admin, is_owner, is_restricted, is_app_user) VALUES ",
+        );
+        sql.push_str(&placeholders(chunk.len(), 21));
+        sql.push_str(
+            " ON CONFLICT (user_id) DO UPDATE SET ship_talkers_id = EXCLUDED.ship_talkers_id, merged_name = EXCLUDED.merged_name, display_name = EXCLUDED.display_name, real_name = EXCLUDED.real_name, username = EXCLUDED.username, email = EXCLUDED.email, title = EXCLUDED.title, status_text = EXCLUDED.status_text, status_emoji = EXCLUDED.status_emoji, tz = EXCLUDED.tz, tz_label = EXCLUDED.tz_label, locale = EXCLUDED.locale, pfp = EXCLUDED.pfp, updated = EXCLUDED.updated, is_bot = EXCLUDED.is_bot, is_deleted = EXCLUDED.is_deleted, is_admin = EXCLUDED.is_admin, is_owner = EXCLUDED.is_owner, is_restricted = EXCLUDED.is_restricted, is_app_user = EXCLUDED.is_app_user",
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for u in chunk {
+            q = q
+                .bind(&u.user_id)
+                .bind(crate::base36::encode(u.user_id.as_bytes()))
+                .bind(&u.merged_name)
+                .bind(&u.display_name)
+                .bind(&u.real_name)
+                .bind(&u.username)
+                .bind(&u.email)
+                .bind(&u.title)
+                .bind(&u.status_text)
+                .bind(&u.status_emoji)
+                .bind(&u.tz)
+                .bind(&u.tz_label)
+                .bind(&u.locale)
+                .bind(&u.pfp)
+                .bind(u.updated as i64)
+                .bind(u.is_bot as i16)
+                .bind(u.is_deleted as i16)
+                .bind(u.is_admin as i16)
+                .bind(u.is_owner as i16)
+                .bind(u.is_restricted as i16)
+                .bind(u.is_app_user as i16);
+        }
+        q.execute(pool).await?;
+    }
+    Ok(())
+}
 
 pub async fn record_admin_audit_log(
     pool: &PgPool,
@@ -102,12 +368,12 @@ pub async fn opt_in_slack_user(
     )
     .bind(slack_user_id)
     .bind(source)
-    .bind(ship_talkers_lib::base36::encode(slack_user_id.as_bytes()))
+    .bind(crate::base36::encode(slack_user_id.as_bytes()))
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
     if !was_active {
-        let ship_talkers_id = ship_talkers_lib::base36::encode(slack_user_id.as_bytes());
+        let ship_talkers_id = crate::base36::encode(slack_user_id.as_bytes());
         sqlx::query("DELETE FROM user_scores WHERE user_id = $1")
             .bind(slack_user_id)
             .execute(&mut *tx)
@@ -129,7 +395,7 @@ pub async fn opt_in_slack_user(
 
 pub async fn opt_out_slack_user(pool: &PgPool, slack_user_id: &str) -> Result<bool, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let ship_talkers_id = ship_talkers_lib::base36::encode(slack_user_id.as_bytes());
+    let ship_talkers_id = crate::base36::encode(slack_user_id.as_bytes());
     sqlx::query(
         "INSERT INTO slack_user_consents
              (slack_user_id, ship_talkers_id, consent_source, oauth_active)
@@ -233,7 +499,7 @@ pub async fn opt_out_slack_user(pool: &PgPool, slack_user_id: &str) -> Result<bo
 }
 
 pub async fn mark_slack_oauth_active(pool: &PgPool, slack_user_id: &str) -> Result<(), String> {
-    let ship_talkers_id = ship_talkers_lib::base36::encode(slack_user_id.as_bytes());
+    let ship_talkers_id = crate::base36::encode(slack_user_id.as_bytes());
     sqlx::query(
         "INSERT INTO slack_user_consents
              (slack_user_id, ship_talkers_id, consent_source, oauth_active)
@@ -724,4 +990,642 @@ impl AuthDb {
 fn sha256_hex(input: &str) -> String {
     let hash = Sha256::digest(input.as_bytes());
     hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reconciles the maintained `message_count` with the real row count.
+pub async fn seed_message_count(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(total) =
+        sqlx::query_scalar::<_, i64>("SELECT total FROM message_count WHERE id = 1")
+            .fetch_optional(pool)
+            .await?
+    {
+        tracing::debug!("Using maintained message count of {}", total.max(0));
+        return Ok(());
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM slack_messages")
+        .fetch_one(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO message_count (id, total) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET total = EXCLUDED.total",
+    )
+    .bind(count.max(0))
+    .execute(pool)
+    .await?;
+    tracing::info!("Reconciled message_count to {} messages", count.max(0));
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SlackMessageRow {
+    pub user_id: String,
+    pub channel_id: String,
+    pub message_ts: u64,
+    pub char_count: i32,
+    pub thread_ts: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlackReactionRow {
+    pub channel_id: String,
+    pub message_ts: u64,
+    pub emoji: String,
+    pub user_id: String,
+}
+
+/// Converts a Slack timestamp string ("seconds.microseconds") to microseconds.
+pub fn slack_ts_to_micros(ts: &str) -> u64 {
+    let (secs, frac) = match ts.split_once('.') {
+        Some((s, f)) => (s, f),
+        None => (ts, "0"),
+    };
+    let secs: u64 = secs.parse().unwrap_or(0);
+    let micros: u64 = frac.parse().unwrap_or(0);
+    secs.saturating_mul(1_000_000).saturating_add(micros)
+}
+
+/// Formats microseconds as a Slack timestamp string ("seconds.microseconds").
+pub fn micros_to_slack_ts(micros: u64) -> String {
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
+static IDENTITY_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i32>>> =
+    std::sync::OnceLock::new();
+static CHANNEL_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i32>>> =
+    std::sync::OnceLock::new();
+pub async fn load_locator_caches(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let identities: Vec<(String, i32)> =
+        sqlx::query_as("SELECT ship_talkers_id, internal_id FROM slack_identities")
+            .fetch_all(pool)
+            .await?;
+    let channels: Vec<(String, i32)> =
+        sqlx::query_as("SELECT ship_talkers_id, internal_id FROM slack_channels")
+            .fetch_all(pool)
+            .await?;
+    IDENTITY_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "locator cache poisoned")?
+        .extend(identities);
+    CHANNEL_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "locator cache poisoned")?
+        .extend(channels);
+    Ok(())
+}
+
+async fn locator_id(
+    pool: &PgPool,
+    raw: &str,
+    channel: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let anonymous = crate::base36::encode(raw.as_bytes());
+    let cache = if channel {
+        CHANNEL_CACHE.get_or_init(Default::default)
+    } else {
+        IDENTITY_CACHE.get_or_init(Default::default)
+    };
+    if let Some(id) = cache
+        .lock()
+        .map_err(|_| "locator cache poisoned")?
+        .get(&anonymous)
+        .copied()
+    {
+        return Ok(id);
+    }
+    let id = if channel {
+        sqlx::query_scalar::<_, i32>("INSERT INTO slack_channels (ship_talkers_id, channel_id) VALUES ($1, $2) ON CONFLICT (ship_talkers_id) DO UPDATE SET ship_talkers_id = EXCLUDED.ship_talkers_id RETURNING internal_id")
+            .bind(&anonymous).bind(raw).fetch_one(pool).await?
+    } else {
+        sqlx::query_scalar::<_, i32>("INSERT INTO slack_identities (ship_talkers_id) VALUES ($1) ON CONFLICT (ship_talkers_id) DO UPDATE SET ship_talkers_id = EXCLUDED.ship_talkers_id RETURNING internal_id")
+            .bind(&anonymous).fetch_one(pool).await?
+    };
+    cache
+        .lock()
+        .map_err(|_| "locator cache poisoned")?
+        .insert(anonymous, id);
+    Ok(id)
+}
+
+/// Parses an ISO "YYYY-MM-DD" date string into a `time::Date`.
+pub fn parse_date(s: &str) -> Option<time::Date> {
+    let mut parts = s.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub async fn insert_messages(
+    pool: &PgPool,
+    messages: &[SlackMessageRow],
+) -> Result<u64, Box<dyn std::error::Error>> {
+    if messages.is_empty() {
+        return Ok(0);
+    }
+    let count = messages.len() as u64;
+    for chunk in messages.chunks(INSERT_CHUNK) {
+        let mut sql = String::from(
+            "INSERT INTO slack_messages (identity_id, channel_id, message_ts, char_count, thread_ts) VALUES ",
+        );
+        sql.push_str(&placeholders(chunk.len(), 5));
+        sql.push_str(
+            " ON CONFLICT (channel_id, message_ts) DO UPDATE SET identity_id = EXCLUDED.identity_id, char_count = EXCLUDED.char_count, thread_ts = EXCLUDED.thread_ts",
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for msg in chunk {
+            let identity_id = locator_id(pool, &msg.user_id, false).await?;
+            let channel_id = locator_id(pool, &msg.channel_id, true).await?;
+            q = q
+                .bind(identity_id)
+                .bind(channel_id)
+                .bind(msg.message_ts as i64)
+                .bind(msg.char_count)
+                .bind(msg.thread_ts.map(|ts| ts as i64));
+        }
+        q.execute(pool).await?;
+    }
+    Ok(count)
+}
+
+pub async fn insert_reactions(
+    pool: &PgPool,
+    rows: &[SlackReactionRow],
+) -> Result<u64, Box<dyn std::error::Error>> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut touched: Vec<(String, i64)> = rows
+        .iter()
+        .map(|r| (r.channel_id.clone(), r.message_ts as i64))
+        .collect();
+    touched.sort();
+    touched.dedup();
+
+    let mut tx = pool.begin().await?;
+    for chunk in touched.chunks(INSERT_CHUNK) {
+        let ids: Vec<String> = chunk.iter().map(|(id, _)| id.clone()).collect();
+        let tss: Vec<i64> = chunk.iter().map(|(_, ts)| *ts).collect();
+        sqlx::query(
+            "DELETE FROM slack_reactions r
+             USING unnest($1::text[], $2::bigint[]) AS t(channel_id, message_ts)
+             WHERE r.channel_id = t.channel_id AND r.message_ts = t.message_ts",
+        )
+        .bind(&ids)
+        .bind(&tss)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for chunk in rows.chunks(INSERT_CHUNK) {
+        let mut sql = String::from(
+            "INSERT INTO slack_reactions (channel_id, message_ts, emoji, user_id) VALUES ",
+        );
+        sql.push_str(&placeholders(chunk.len(), 4));
+        sql.push_str(" ON CONFLICT (channel_id, message_ts, emoji, user_id) DO NOTHING");
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for row in chunk {
+            q = q
+                .bind(&row.channel_id)
+                .bind(row.message_ts as i64)
+                .bind(&row.emoji)
+                .bind(&row.user_id);
+        }
+        q.execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len() as u64)
+}
+
+pub async fn get_known_channel_ids(
+    pool: &PgPool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT channel_id FROM slack_channels WHERE channel_id NOT IN (SELECT slack_channel_id FROM blacklisted_channels) ORDER BY channel_id")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows)
+}
+
+pub async fn get_user_updates(
+    pool: &PgPool,
+) -> Result<HashMap<String, u64>, Box<dyn std::error::Error>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT user_id, updated FROM users")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, updated)| (id, updated as u64))
+        .collect())
+}
+
+pub async fn get_user_ids_without_pfp(
+    pool: &PgPool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT user_id FROM users WHERE pfp = ''")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+// Non-bot, non-deleted users missing their full-name/handle fields, so the users.list sync re-fetches them even if Slack's `updated` timestamp hasn't moved
+// (e.g. right after the split of display_name into separate fields).
+pub async fn get_user_ids_missing_profile(
+    pool: &PgPool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT user_id FROM users \
+         WHERE is_bot = 0 AND is_deleted = 0 \
+           AND (real_name = '' OR username = '')",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_max_message_ts(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    let row: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT max(m.message_ts) FROM slack_messages m JOIN slack_channels c ON c.internal_id = m.channel_id WHERE c.channel_id = $1")
+            .bind(channel_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.flatten().map(|v| v.max(0) as u64))
+}
+
+pub async fn get_scraped_channel_ids(
+    pool: &PgPool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT channel_id FROM scraped_channels")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+pub async fn mark_channels_scraped(
+    pool: &PgPool,
+    channel_ids: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if channel_ids.is_empty() {
+        return Ok(());
+    }
+    for chunk in channel_ids.chunks(INSERT_CHUNK) {
+        let mut sql = String::from("INSERT INTO scraped_channels (channel_id) VALUES ");
+        sql.push_str(&placeholders(chunk.len(), 1));
+        sql.push_str(" ON CONFLICT (channel_id) DO NOTHING");
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for id in chunk {
+            q = q.bind(id);
+        }
+        q.execute(pool).await?;
+    }
+    tracing::info!("Recorded {} channels as scraped", channel_ids.len());
+    Ok(())
+}
+
+pub async fn mark_channel_scraped(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query(
+        "INSERT INTO scraped_channels (channel_id) VALUES ($1) ON CONFLICT (channel_id) DO NOTHING",
+    )
+    .bind(channel_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn backfill_scraped_channels(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let initialized: Option<i16> =
+        sqlx::query_scalar("SELECT done FROM backfill_meta WHERE name = 'scraped_channels'")
+            .fetch_optional(pool)
+            .await?;
+    if initialized == Some(1) {
+        return Ok(());
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT channel_id FROM (
+            SELECT channel_id FROM scrape_checkpoints WHERE fully_scraped = 1
+            UNION
+            SELECT DISTINCT c.channel_id FROM slack_messages m JOIN slack_channels c ON c.internal_id = m.channel_id
+        ) s
+        WHERE channel_id NOT IN (SELECT channel_id FROM scraped_channels)",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    if ids.is_empty() {
+        sqlx::query(
+            "INSERT INTO backfill_meta (name, done) VALUES ('scraped_channels', 1)
+             ON CONFLICT (name) DO UPDATE SET done = EXCLUDED.done",
+        )
+        .execute(pool)
+        .await?;
+        return Ok(());
+    }
+
+    tracing::info!(
+        "Backfilling {} previously-scraped channels into scraped_channels",
+        ids.len()
+    );
+    mark_channels_scraped(pool, &ids).await?;
+    sqlx::query(
+        "INSERT INTO backfill_meta (name, done) VALUES ('scraped_channels', 1)
+         ON CONFLICT (name) DO UPDATE SET done = EXCLUDED.done",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn is_fully_scraped(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let count: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM scrape_checkpoints WHERE channel_id = $1 AND fully_scraped = 1",
+    )
+    .bind(channel_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(count.is_some())
+}
+
+pub async fn mark_fully_scraped(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query(
+        "INSERT INTO scrape_checkpoints (channel_id, fully_scraped) VALUES ($1, 1)
+         ON CONFLICT (channel_id) DO UPDATE SET fully_scraped = EXCLUDED.fully_scraped",
+    )
+    .bind(channel_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_fully_scraped(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query("UPDATE scrape_checkpoints SET fully_scraped = 0 WHERE channel_id = $1")
+        .bind(channel_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn get_thread_rescan_at(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let timestamp: Option<i64> =
+        sqlx::query_scalar("SELECT thread_rescan_at FROM scrape_checkpoints WHERE channel_id = $1")
+            .bind(channel_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(timestamp.unwrap_or(0).max(0) as u64)
+}
+
+pub async fn mark_thread_rescan(
+    pool: &PgPool,
+    channel_id: &str,
+    timestamp: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query(
+        "INSERT INTO scrape_checkpoints (channel_id, fully_scraped, thread_rescan_at)
+         VALUES ($1, 0, $2)
+         ON CONFLICT (channel_id) DO UPDATE SET thread_rescan_at = EXCLUDED.thread_rescan_at",
+    )
+    .bind(channel_id)
+    .bind(timestamp as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_archived_channel_ids(
+    pool: &PgPool,
+    channel_ids: &[String],
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    if channel_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT channel_id FROM slack_channels WHERE channel_id = ANY($1) AND is_archived = 1",
+    )
+    .bind(channel_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+pub async fn get_archived_scraped_channel_ids(
+    pool: &PgPool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let rows = sqlx::query(
+        "SELECT c.channel_id
+         FROM slack_channels c
+         JOIN scrape_checkpoints s ON s.channel_id = c.channel_id
+         WHERE c.is_archived = 1 AND s.fully_scraped = 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+pub async fn is_thread_fully_scraped(
+    pool: &PgPool,
+    channel_id: &str,
+    thread_ts: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let row: Option<i16> = sqlx::query_scalar(
+        "SELECT fully_scraped FROM thread_checkpoints WHERE channel_id = $1 AND thread_ts = $2",
+    )
+    .bind(channel_id)
+    .bind(thread_ts)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row == Some(1))
+}
+
+pub async fn mark_thread_fully_scraped(
+    pool: &PgPool,
+    channel_id: &str,
+    thread_ts: &str,
+    latest_reply_ts: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query(
+        "INSERT INTO thread_checkpoints
+             (channel_id, thread_ts, fully_scraped, latest_reply_ts)
+         VALUES ($1, $2, 1, $3)
+         ON CONFLICT (channel_id, thread_ts) DO UPDATE SET
+             fully_scraped = EXCLUDED.fully_scraped,
+             latest_reply_ts = EXCLUDED.latest_reply_ts",
+    )
+    .bind(channel_id)
+    .bind(thread_ts)
+    .bind(latest_reply_ts as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_thread_high_water_mark(
+    pool: &PgPool,
+    channel_id: &str,
+    thread_ts: &str,
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT latest_reply_ts FROM thread_checkpoints
+         WHERE channel_id = $1 AND thread_ts = $2",
+    )
+    .bind(channel_id)
+    .bind(thread_ts)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(timestamp) = stored.filter(|&timestamp| timestamp > 0) {
+        return Ok(Some(timestamp as u64));
+    }
+    get_max_thread_reply_ts(pool, channel_id, thread_ts).await
+}
+
+pub async fn get_thread_activities(
+    pool: &PgPool,
+    channel_id: &str,
+    thread_ts: &[String],
+) -> Result<HashMap<String, (bool, i64, u64)>, Box<dyn std::error::Error>> {
+    if thread_ts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, i16, i64, i64)> = sqlx::query_as(
+        "SELECT thread_ts, fully_scraped, slack_reply_count, slack_latest_reply_ts
+         FROM thread_checkpoints
+         WHERE channel_id = $1 AND thread_ts = ANY($2)",
+    )
+    .bind(channel_id)
+    .bind(thread_ts)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(ts, fully_scraped, reply_count, latest_reply)| {
+            (
+                ts,
+                (fully_scraped == 1, reply_count, latest_reply.max(0) as u64),
+            )
+        })
+        .collect())
+}
+
+pub async fn upsert_thread_activities(
+    pool: &PgPool,
+    channel_id: &str,
+    activities: &[(String, i64, u64)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if activities.is_empty() {
+        return Ok(());
+    }
+    let timestamps: Vec<String> = activities.iter().map(|(ts, _, _)| ts.clone()).collect();
+    let reply_counts: Vec<i64> = activities.iter().map(|(_, count, _)| *count).collect();
+    let latest_replies: Vec<i64> = activities.iter().map(|(_, _, ts)| *ts as i64).collect();
+    sqlx::query(
+        "INSERT INTO thread_checkpoints
+             (channel_id, thread_ts, fully_scraped, latest_reply_ts,
+              slack_reply_count, slack_latest_reply_ts)
+         SELECT $1, thread_ts, 0, 0, reply_count, latest_reply_ts
+         FROM unnest($2::text[], $3::bigint[], $4::bigint[])
+              AS activity(thread_ts, reply_count, latest_reply_ts)
+         ON CONFLICT (channel_id, thread_ts) DO UPDATE SET
+             slack_reply_count = EXCLUDED.slack_reply_count,
+             slack_latest_reply_ts = EXCLUDED.slack_latest_reply_ts",
+    )
+    .bind(channel_id)
+    .bind(&timestamps)
+    .bind(&reply_counts)
+    .bind(&latest_replies)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_max_thread_reply_ts(
+    pool: &PgPool,
+    channel_id: &str,
+    thread_ts: &str,
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    let row: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT max(m.message_ts) FROM slack_messages m JOIN slack_channels c ON c.internal_id = m.channel_id WHERE c.channel_id = $1 AND m.thread_ts = $2",
+    )
+    .bind(channel_id)
+    .bind(slack_ts_to_micros(thread_ts) as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.flatten().map(|v| v.max(0) as u64))
+}
+
+/// All distinct thread root timestamps stored for a channel. Used by the
+/// thread-reply recovery pass to re-fetch threads whose first-scrape thread
+/// phase was interrupted, since their roots are older than the rescan window.
+pub async fn get_thread_roots(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT thread_ts FROM slack_messages m JOIN slack_channels c ON c.internal_id = m.channel_id \
+         WHERE c.channel_id = $1 AND thread_ts IS NOT NULL",
+    )
+    .bind(channel_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|ts| micros_to_slack_ts(ts.max(0) as u64))
+        .collect())
+}
+
+/// The channel id where the incremental sweep should resume. Empty means a fresh sweep from the start of the channel list.
+pub async fn get_sweep_resume(pool: &PgPool) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT resume_channel FROM scrape_sweep WHERE id = 1")
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.filter(|r| !r.is_empty()))
+}
+
+/// Records the current sweep position as the last fully-processed channel.
+pub async fn set_sweep_resume(
+    pool: &PgPool,
+    channel_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query(
+        "INSERT INTO scrape_sweep (id, resume_channel, updated) VALUES (1, $1, now())
+         ON CONFLICT (id) DO UPDATE SET resume_channel = EXCLUDED.resume_channel, updated = now()",
+    )
+    .bind(channel_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Clears the resume cursor so the next sweep starts fresh from the start.
+pub async fn clear_sweep_resume(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query(
+        "INSERT INTO scrape_sweep (id, resume_channel, updated) VALUES (1, '', now())
+         ON CONFLICT (id) DO UPDATE SET resume_channel = '', updated = now()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }

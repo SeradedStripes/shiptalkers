@@ -14,11 +14,13 @@ pub fn init_tls() {
 }
 
 pub mod auth;
+pub mod base36;
 pub mod bot_image;
 pub mod db;
+pub mod scraper;
+pub mod sessionize;
 pub mod settings;
 pub mod slack;
 pub mod website;
 
-pub use ship_talkers_lib::sessionize;
-pub use ship_talkers_lib::sqlx;
+pub use sqlx;

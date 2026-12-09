@@ -8,7 +8,6 @@ on:
       - "Cargo.lock"
       - ".dockerignore"
       - "shiptalkers-app/**"
-      - "shiptalkers-lib/**"
       - ".github/actions/build-push-docker/**"
       - ".github/workflows/build-shiptalkers-app.yml"
   workflow_dispatch:

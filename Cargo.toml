@@ -1,11 +1,7 @@
-# This is the root Cargo.toml file for the ship-talkers project.
-
 [workspace]
 resolver = "3"
 members = [
     "shiptalkers-app",
-    "shiptalkers-lib",
-    "shiptalkers-scraper",
 ]
 
 [workspace.lints.clippy]
