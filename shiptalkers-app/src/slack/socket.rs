@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -134,7 +134,7 @@ async fn run_socket(
     let mut failures = 0u32;
 
     // Track recently-processed (channel, ts) so an event Slack redelivers is only handled once.
-    let seen: Mutex<VecDeque<(String, String, i64)>> = Mutex::new(VecDeque::new());
+    let seen: Arc<Mutex<VecDeque<(String, String, i64)>>> = Arc::new(Mutex::new(VecDeque::new()));
 
     loop {
         match serve_socket(
@@ -185,7 +185,7 @@ async fn serve_socket(
     app_token: &str,
     pool: &sqlx::PgPool,
     settings: &RuntimeSettings,
-    seen: &Mutex<VecDeque<(String, String, i64)>>,
+    seen: &Arc<Mutex<VecDeque<(String, String, i64)>>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let resp: ConnectionsOpenResponse = client
         .post("https://slack.com/api/apps.connections.open")
@@ -260,16 +260,24 @@ async fn serve_socket(
                                         handle_team_join(client, event, pool).await;
                                     }
                                     "message" => {
-                                        handle_message(
-                                            client,
-                                            socket_idx,
-                                            num_sockets,
-                                            pool,
-                                            settings,
-                                            event,
-                                            seen,
-                                        )
-                                        .await;
+                                        // Handle replies off the read loop so a slow render or upload does not delay reading and acking later events.
+                                        let client = client.clone();
+                                        let pool = pool.clone();
+                                        let settings = settings.clone();
+                                        let seen = Arc::clone(seen);
+                                        let event = event.clone();
+                                        tokio::spawn(async move {
+                                            handle_message(
+                                                &client,
+                                                socket_idx,
+                                                num_sockets,
+                                                &pool,
+                                                &settings,
+                                                &event,
+                                                &seen,
+                                            )
+                                            .await;
+                                        });
                                     }
                                     _ => {}
                                 }
