@@ -112,7 +112,8 @@ fn all_time_query_has_no_range_binds() {
     assert_eq!(binds, Vec::<i64>::new());
     assert_eq!(
         sql,
-        "SELECT sum(duration)::bigint FROM hackatime_spans WHERE slack_id = $1"
+        "SELECT count(*)::bigint AS spans, sum(duration)::bigint AS seconds \
+         FROM hackatime_spans WHERE slack_id = $1"
     );
 }
 
@@ -177,8 +178,8 @@ fn range_queries_use_case_not_clickhouse_if() {
     for range in [TimeRange::Since(100), TimeRange::Between(100, 200)] {
         let (sql, _) = build_coding_query(&range);
         assert!(
-            sql.starts_with("SELECT sum(CASE WHEN "),
-            "SQL must use CASE WHEN for range-scoped overlap: {sql}"
+            sql.starts_with("SELECT count(*)::bigint AS spans, sum(CASE WHEN "),
+            "SQL must count spans and use CASE WHEN for range-scoped overlap: {sql}"
         );
     }
 }

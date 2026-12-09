@@ -627,7 +627,11 @@ async fn handle_message(
         None if is_bare_mention(&text) => TimeRange::AllTime,
         None => return,
     };
-    let first_consent = match postgres_db::opt_in_slack_user(pool, &sender, "slack_message").await {
+    let (consent, populated) = tokio::join!(
+        postgres_db::opt_in_slack_user(pool, &sender, "slack_message"),
+        user_has_scores(pool, &sender),
+    );
+    let first_consent = match consent {
         Ok(first) => first,
         Err(e) => {
             tracing::error!("Failed to record consent for Slack user {}: {}", sender, e);
@@ -656,12 +660,6 @@ async fn handle_message(
         }
         return;
     }
-    let populated: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_scores WHERE user_id = $1)")
-            .bind(&sender)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(false);
     if !populated {
         if let Err(e) =
             post_message(client, &bot_token, &msg.channel, &msg.ts, POPULATION_WAIT).await
@@ -679,14 +677,16 @@ async fn handle_message(
         text
     );
 
-    let (slack_seconds, coding_seconds) = query_stats(pool, &user, &range, &text).await;
+    let ((slack_seconds, coding_seconds), (user_name, user_deactivated)) = tokio::join!(
+        query_stats(pool, &user, &range, &text),
+        user_display_name(pool, &user),
+    );
     if slack_seconds == 0 && coding_seconds == 0 {
         if let Err(e) = post_message(client, &bot_token, &msg.channel, &msg.ts, RANGE_WAIT).await {
             tracing::error!("Stats bot: failed to post range wait message: {}", e);
         }
         return;
     }
-    let (user_name, user_deactivated) = user_display_name(pool, &user).await;
 
     let (percent, more, other) = if slack_seconds >= coding_seconds {
         let percent = if coding_seconds > 0 {
@@ -769,9 +769,10 @@ async fn query_stats(
     range: &TimeRange,
     message: &str,
 ) -> (u64, u64) {
-    let slack = query_slack_seconds(pool, user, range).await;
-    let coding = query_coding_seconds(pool, user, range, message).await;
-    (slack, coding)
+    tokio::join!(
+        query_slack_seconds(pool, user, range),
+        query_coding_seconds(pool, user, range, message),
+    )
 }
 
 async fn query_slack_seconds(pool: &sqlx::PgPool, user: &str, range: &TimeRange) -> u64 {
@@ -868,40 +869,34 @@ async fn query_slack_seconds(pool: &sqlx::PgPool, user: &str, range: &TimeRange)
 
 /// Coding seconds for a user within the requested range, summed as the exact
 /// overlap of the `hackatime_spans` rows with the range (spans crossing the
-/// boundaries only count the part inside). When the user has no span rows yet
-/// (never synced), falls back to the all-time `total_minutes` so the card
-/// still shows a number.
+/// boundaries only count the part inside). The same query also reports whether
+/// the user has any span rows; when they have none (never synced), falls back
+/// to the all-time `total_minutes` so the card still shows a number.
 async fn query_coding_seconds(
     pool: &sqlx::PgPool,
     user: &str,
     range: &TimeRange,
     message: &str,
 ) -> u64 {
-    let has_rows: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM hackatime_spans WHERE slack_id = $1")
-            .bind(user)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0);
-    if has_rows == 0 {
-        tracing::info!(
-            user,
-            range = range.label().as_str(),
-            message,
-            "query_coding_seconds: no hackatime_spans rows, falling back to total_minutes"
-        );
-        return query_total_minutes(pool, user).await * 60;
-    }
     let (sql, binds) = build_coding_query(range);
     let start_date = range.start_date().unwrap_or_default();
     let end_date = range.end_date().unwrap_or_default();
-    let mut query = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(sql.as_str()));
+    let mut query = sqlx::query_as::<_, (i64, Option<i64>)>(sqlx::AssertSqlSafe(sql.as_str()));
     for b in &binds {
         query = query.bind(*b);
     }
     query = query.bind(user);
     match query.fetch_one(pool).await {
-        Ok(secs) => {
+        Ok((0, _)) => {
+            tracing::info!(
+                user,
+                range = range.label().as_str(),
+                message,
+                "query_coding_seconds: no hackatime_spans rows, falling back to total_minutes"
+            );
+            query_total_minutes(pool, user).await * 60
+        }
+        Ok((_, secs)) => {
             let secs = secs.unwrap_or(0).max(0) as u64;
             tracing::info!(
                 user,
@@ -932,8 +927,8 @@ async fn query_coding_seconds(
 }
 
 /// Builds the SQL expression and bind values for the coding-overlap query.
-/// The returned `sql` always ends with a final placeholder bound to the
-/// `slack_id`, which the caller must bind after the range values in `binds`.
+/// It also counts the user's span rows so callers can tell a never-synced user from a range with no overlap.
+/// The returned `sql` always ends with a final placeholder bound to the `slack_id`, which the caller must bind after the range values in `binds`.
 pub fn build_coding_query(range: &TimeRange) -> (String, Vec<i64>) {
     let span_start = "start_ts";
     let span_end = "(start_ts + duration)";
@@ -954,7 +949,10 @@ pub fn build_coding_query(range: &TimeRange) -> (String, Vec<i64>) {
         (None, _) => (String::from("sum(duration)"), Vec::new()),
     };
     let next = binds.len() + 1;
-    let sql = format!("SELECT {expr}::bigint FROM hackatime_spans WHERE slack_id = ${next}");
+    let sql = format!(
+        "SELECT count(*)::bigint AS spans, {expr}::bigint AS seconds \
+         FROM hackatime_spans WHERE slack_id = ${next}"
+    );
     (sql, binds)
 }
 
@@ -967,6 +965,14 @@ async fn query_total_minutes(pool: &sqlx::PgPool, user: &str) -> u64 {
     .await
     .unwrap_or(0)
     .max(0) as u64
+}
+
+async fn user_has_scores(pool: &sqlx::PgPool, user: &str) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM user_scores WHERE user_id = $1)")
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false)
 }
 
 async fn user_display_name(pool: &sqlx::PgPool, user: &str) -> (String, bool) {

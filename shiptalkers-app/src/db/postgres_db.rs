@@ -79,25 +79,19 @@ pub async fn opt_in_slack_user(
     source: &str,
 ) -> Result<bool, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let permanently_revoked: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM slack_user_consents
-         WHERE slack_user_id = $1 AND opt_out_locked",
+    let consent: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT opt_out_locked, revoked_at IS NULL
+         FROM slack_user_consents
+         WHERE slack_user_id = $1",
     )
     .bind(slack_user_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    if permanently_revoked.is_some() {
+    let was_active = consent.is_some_and(|(_, active)| active);
+    if consent.is_some_and(|(locked, _)| locked) {
         return Err("This user has opted out permanently and cannot opt in again".into());
     }
-    let was_active: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM slack_user_consents
-         WHERE slack_user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(slack_user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
     sqlx::query(
         "INSERT INTO slack_user_consents (slack_user_id, ship_talkers_id, consent_source)
          VALUES ($1, $3, $2)
@@ -112,7 +106,7 @@ pub async fn opt_in_slack_user(
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    if was_active.is_none() {
+    if !was_active {
         let ship_talkers_id = ship_talkers_lib::base36::encode(slack_user_id.as_bytes());
         sqlx::query("DELETE FROM user_scores WHERE user_id = $1")
             .bind(slack_user_id)
@@ -130,7 +124,7 @@ pub async fn opt_in_slack_user(
         );
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(was_active.is_none())
+    Ok(!was_active)
 }
 
 pub async fn opt_out_slack_user(pool: &PgPool, slack_user_id: &str) -> Result<bool, String> {
