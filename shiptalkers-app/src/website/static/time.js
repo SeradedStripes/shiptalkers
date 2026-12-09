@@ -1,5 +1,4 @@
-// The only JavaScript loaded on public pages. Converts UTC <time> elements to
-// the visitor's local timezone. With JS disabled the UTC fallback text stays.
+// Converts UTC <time> elements to the visitor's local timezone.
 document.querySelectorAll("time[datetime]").forEach(function (el) {
     var d = new Date(el.getAttribute("datetime"));
     if (isNaN(d.getTime())) {

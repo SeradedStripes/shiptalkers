@@ -4,40 +4,56 @@ use std::sync::{Arc, RwLock};
 pub const SETTING_KEYS: &[&str] = &[
     "BASE_URL",
     "DATABASE_URL",
+    "DONT_SCRAPE",
     "HACKATIME_CLIENT_ID",
     "HACKATIME_CLIENT_SECRET",
     "HCA_CLIENT_ID",
     "HCA_CLIENT_SECRET",
     "HOST",
+    "MAX_SCRAPING_PER_MIN",
     "PORT",
     "SESSION_SECRET",
+    "SHIPTALKERS_ADMIN_SLACKID",
     "SLACK_APP_TOKENS",
     "SLACK_BOT_TOKENS",
+    "SLACK_CHANNEL_CONCURRENCY",
+    "SLACK_INCREMENTAL_BUDGET_SECS",
     "SLACK_MAIN_CHANNEL",
-    "SHIPTALKERS_ADMIN_SLACKID",
+    "SLACK_MAX_INFLIGHT",
+    "SLACK_REQUEST_DELAY_MS",
+    "SLACK_THREAD_RESCAN_HOURS",
+    "SLACK_THREAD_RESCAN_INTERVAL_HOURS",
+    "SLACK_USER_SYNC_DELAY_MS",
+    "SLACK_USER_TOKENS",
 ];
 
 fn default_value(key: &str) -> &str {
     match key {
         "BASE_URL" => "http://localhost:3000",
         "HOST" => "0.0.0.0",
+        "MAX_SCRAPING_PER_MIN" => "250",
         "PORT" => "3000",
+        "SLACK_CHANNEL_CONCURRENCY" => "8",
+        "SLACK_INCREMENTAL_BUDGET_SECS" => "300",
+        "SLACK_MAX_INFLIGHT" => "8",
+        "SLACK_REQUEST_DELAY_MS" => "1200",
+        "SLACK_THREAD_RESCAN_HOURS" => "168",
+        "SLACK_THREAD_RESCAN_INTERVAL_HOURS" => "24",
+        "SLACK_USER_SYNC_DELAY_MS" => "3000",
         _ => "",
     }
 }
 
-/// Keys that hold comma-separated lists. These also accept numbered variants
-/// (`SLACK_BOT_TOKENS_1`, `SLACK_BOT_TOKENS_2`, ...) so long tokens can be
-/// added as short separate lines instead of one giant line.
+/// Keys that hold comma-separated lists and accept numbered variants.
 const LIST_KEYS: &[&str] = &[
+    "SHIPTALKERS_ADMIN_SLACKID",
     "SLACK_APP_TOKENS",
     "SLACK_BOT_TOKENS",
-    "SHIPTALKERS_ADMIN_SLACKID",
+    "SLACK_USER_TOKENS",
 ];
 const MAX_LIST_VARIANTS: u32 = 64;
 
-/// Settings read from environment variables at startup, with defaults for keys
-/// that are unset. All subsystems read their knobs from here.
+/// Settings read from the environment at startup, with defaults for unset keys.
 #[derive(Clone)]
 pub struct RuntimeSettings {
     inner: Arc<RwLock<HashMap<String, String>>>,
@@ -89,6 +105,10 @@ impl RuntimeSettings {
             .get(key)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn get_u64(&self, key: &str) -> u64 {
+        self.get(key).parse().unwrap_or(0)
     }
 
     pub fn get_list(&self, key: &str) -> Vec<String> {

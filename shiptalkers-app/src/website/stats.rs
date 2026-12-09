@@ -88,7 +88,7 @@ async fn render_user_stats(
     let ch = state.pool()?;
     let signed_in = super::signed_in(state, headers);
 
-    let ship_talkers_id = ship_talkers_lib::base36::encode(slack_id.as_bytes());
+    let ship_talkers_id = crate::base36::encode(slack_id.as_bytes());
     let consented = crate::db::postgres_db::is_slack_user_consented(ch, slack_id).await;
 
     #[derive(Debug)]

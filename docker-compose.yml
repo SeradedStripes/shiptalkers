@@ -16,27 +16,6 @@ services:
       postgres:
         condition: service_healthy
 
-  scraper:
-    build:
-      context: .
-      dockerfile: shiptalkers-scraper/Dockerfile
-      target: dev
-    volumes:
-      - .:/app
-      - cargo-cache:/usr/local/cargo/registry
-    env_file: ./shiptalkers-scraper/.env
-    environment:
-      - DATABASE_URL=postgres://ship_talkers:ship_talkers@postgres:5432/ship_talkers
-    depends_on:
-      postgres:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:3001/ >/dev/null || exit 1"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 20s
-
   postgres:
     image: postgres:18-alpine
     environment:

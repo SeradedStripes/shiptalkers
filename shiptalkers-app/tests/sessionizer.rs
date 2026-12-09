@@ -1,4 +1,4 @@
-use ship_talkers_lib::sessionize::sessionize;
+use ship_talkers::sessionize::sessionize;
 
 #[test]
 fn empty_input_gives_zeros() {
@@ -94,7 +94,8 @@ fn days_count_spans_session_starts() {
 fn mixed_timeline_accumulates() {
     let s = sessionize(&[(0, 50), (60, 50), (120, 50), (5000, 50), (5100, 50)]);
     assert_eq!(s.session_count, 2);
-    // Session 1: 0..120 + 20 = 140. Session 2: 5000..5100 + 20 = 120.
+    // Session 1: 0..120 + 20 = 140.
+    // Session 2: 5000..5100 + 20 = 120.
     assert_eq!(s.total_seconds, 260);
     assert_eq!(s.longest_seconds, 140);
     assert_eq!(s.day_count, 1);
@@ -136,9 +137,7 @@ fn demo_sessionize_outputs() {
 
 #[test]
 fn deployed_sessionizer_matches_expected_slack_time() {
-    // A realistic day: morning burst, afternoon burst, then a lone evening message.
-    // The expected total pins the exact deployed semantics, so changing the
-    // sessionizer fails here until the expected value is re-derived on purpose.
+    // A realistic day; the expected total pins the deployed sessionizer semantics.
     let events: Vec<(u64, u64)> = vec![
         (8 * 3600, 120),
         (8 * 3600 + 60, 40),
@@ -149,8 +148,10 @@ fn deployed_sessionizer_matches_expected_slack_time() {
         (22 * 3600, 500),
     ];
     let s = sessionize(&events);
-    // Morning: 0..200 + 120/5+10 = 234. Afternoon: 0..300 + 80/5+10 = 326.
-    // Evening lone: 500/5 + 10 = 110. Total 670.
+    // Morning: 0..200 + 120/5+10 = 234.
+    // Afternoon: 0..300 + 80/5+10 = 326.
+    // Evening lone: 500/5 + 10 = 110.
+    // Total 670.
     assert_eq!(s.total_seconds, 670);
     assert_eq!(s.longest_seconds, 326);
     assert_eq!(s.session_count, 3);

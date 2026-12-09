@@ -10,6 +10,8 @@ Are you a real maker or is it all just shiptalk?
 Drop a message in the [#ship-talkers](https://hackclub.enterprise.slack.com/archives/C07TCQ45NTS) channel to find out.
 Website: [here](https://shiptalkers.kirze.de/)
 
+This is mainly for Hack Club slack, it should work with any slack environment though.
+
 ## How it works
 
 The scraper uses Slack bot and user tokens to collect messages, threads, users, channels, reactions, and profile data.

@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::collections::HashMap;
 
-use crate::db::{INSERT_CHUNK, placeholders};
+use crate::db::postgres_db::{INSERT_CHUNK, placeholders};
 
 const HACKATIME_ME_URL: &str = "https://hackatime.hackclub.com/api/v1/authenticated/me";
 const HACKATIME_USER_STATS_URL: &str = "https://hackatime.hackclub.com/api/v1/users";
@@ -52,11 +53,8 @@ pub async fn fetch_hackatime_me(
     Ok(me.slack_id)
 }
 
-/// Fetches coding spans for a Slack user from hackatime over the
-/// `[start_date, end_date)` window. The endpoint is keyed by Slack UID;
-/// One request covers the whole window, so a full-history backfill is a single
-/// call. A 403 means public stats are disabled (only reachable on the
-/// unauthenticated path) and a 404 means no hackatime account exists for this Slack UID
+/// Fetches coding spans for a Slack user over `[start_date, end_date)`.
+/// A 403 means public stats are disabled and a 404 means no account exists for this Slack UID.
 pub async fn fetch_coding_spans(
     client: &reqwest::Client,
     slack_uid: &str,
@@ -104,7 +102,7 @@ pub async fn claim_spans_request(
     Ok(request_count.is_some())
 }
 
-/// Seconds of a coding span (`start_ts` unix seconds + `duration` seconds) that fall inside the range `[range_start, range_end)` (unix seconds; `None` means unbounded).
+/// Seconds of a span that fall inside `[range_start, range_end)` (`None` is unbounded).
 pub fn span_overlap_seconds(
     start_ts: u64,
     duration: u64,
@@ -139,8 +137,7 @@ pub fn today_utc() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// UTC date `days` days after today, e.g. the end boundary for an all-time
-/// hackatime total: tomorrow at midnight includes everything up to now.
+/// UTC date `days` days from today, used for backfill boundaries.
 pub fn days_from_now(days: i64) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -155,8 +152,7 @@ pub fn date_days_ago(days: u64) -> String {
     days_from_now(-(days as i64))
 }
 
-/// UTC date `days` days after the given `YYYY-MM-DD` date, e.g. the start of an
-/// incremental hackatime window one day before the last sync.
+/// UTC date `days` days after `date`, used for incremental windows.
 pub fn date_plus_days(date: &str, days: i64) -> Option<String> {
     let (y, m, d) = parse_iso_date(date)?;
     let day = days_from_civil(y, m, d) + days;
@@ -366,7 +362,7 @@ pub async fn is_hackatime_connected(
     pool: &PgPool,
     slack_id: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    // Only rows with a real token count as connected; the sync-state rows kept for public-only / private / no-account users must not hide the connect
+    // Only rows with a real token count as connected, not sync-state placeholders.
     let row: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM hackatime_connections \
          WHERE slack_id = $1 AND access_token != ''",
@@ -396,7 +392,7 @@ pub enum SyncFailure {
     NoAccount,
     /// The remote service asked callers to wait before retrying.
     RateLimited,
-    /// Transient failure
+    /// Transient failure.
     Message(String),
     /// The process-wide daily request budget is exhausted.
     BudgetExhausted,
@@ -554,4 +550,136 @@ pub async fn sync_coding_activity(
         slack_id
     );
     Ok(())
+}
+
+const STATUS_RETRY_DAYS: u64 = 30;
+const REQUEST_DELAY_MS: u64 = 1000;
+
+fn needs_resync(last_synced_date: Option<&str>, today: &str) -> bool {
+    last_synced_date != Some(today)
+}
+
+/// 30m resync pass: sync every user via token or public API, recording private/no_account states.
+pub async fn resync_all(pool: &PgPool, http: &reqwest::Client) {
+    let user_ids = match get_coding_user_ids(pool).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!("Failed to list users for hackatime resync: {}", e);
+            return;
+        }
+    };
+    let connections = match get_hackatime_connections(pool).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("Failed to list hackatime connections: {}", e);
+            return;
+        }
+    };
+    let conns: HashMap<String, HackatimeConnectionRow> = connections
+        .into_iter()
+        .map(|c| (c.slack_id.clone(), c))
+        .collect();
+    let retry_cutoff = date_days_ago(STATUS_RETRY_DAYS);
+    let today = today_utc();
+
+    let total_users = user_ids.len() as u64;
+
+    let work: Vec<(String, Option<String>)> = user_ids
+        .into_iter()
+        .filter_map(|user_id| {
+            let conn = conns.get(&user_id);
+            if let Some(c) = conn {
+                if matches!(c.status.as_str(), "no_account" | "private")
+                    && c.access_token.is_empty()
+                {
+                    let probed = c.last_synced_date.as_deref().unwrap_or("");
+                    if probed >= retry_cutoff.as_str() {
+                        return None;
+                    }
+                }
+                if !needs_resync(c.last_synced_date.as_deref(), &today) {
+                    return None;
+                }
+            }
+            let token = conn.and_then(|c| {
+                if c.access_token.is_empty() {
+                    None
+                } else {
+                    Some(c.access_token.clone())
+                }
+            });
+            Some((user_id, token))
+        })
+        .collect();
+
+    let skipped = total_users - work.len() as u64;
+    tracing::info!(
+        "hackatime resync pass starting: {} users to sync, {} skipped (no account / private)",
+        work.len(),
+        skipped
+    );
+    let mut synced = 0u64;
+    for (user_id, token) in work {
+        let result = sync_coding_activity(pool, http, &user_id, token.as_deref()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(REQUEST_DELAY_MS)).await;
+        match result {
+            Ok(()) => synced += 1,
+            Err(SyncFailure::PrivateProfile) => {
+                record_hackatime_status(pool, &user_id, "private").await;
+                tracing::info!("{} has a private hackatime profile, needs OAuth", user_id);
+            }
+            Err(SyncFailure::NoAccount) => {
+                record_hackatime_status(pool, &user_id, "no_account").await;
+                tracing::debug!("{} has no hackatime account", user_id);
+            }
+            Err(SyncFailure::RateLimited) => {
+                tracing::warn!("Hackatime rate limit reached, stopping this resync pass");
+                break;
+            }
+            Err(SyncFailure::BudgetExhausted) => {
+                tracing::warn!(
+                    "Hackatime daily request budget exhausted, stopping this resync pass"
+                );
+                break;
+            }
+            Err(SyncFailure::Message(e)) => {
+                tracing::warn!("Coding sync failed for {}: {}", user_id, e);
+            }
+        }
+    }
+    tracing::info!(
+        "hackatime resync pass done: {} synced, {} skipped (no account / private)",
+        synced,
+        skipped
+    );
+}
+
+/// Records why a user cannot be synced so the resync loop skips them.
+async fn record_hackatime_status(pool: &PgPool, slack_id: &str, status: &str) {
+    if let Err(e) = update_hackatime_connection(
+        pool,
+        &HackatimeConnectionRow {
+            slack_id: slack_id.to_string(),
+            access_token: String::new(),
+            last_synced_date: Some(today_utc()),
+            status: status.to_string(),
+            total_minutes: 0,
+        },
+    )
+    .await
+    {
+        tracing::warn!("Failed to record hackatime status {status} for {slack_id}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_resync;
+
+    #[test]
+    fn resync_skips_users_synced_today() {
+        assert!(!needs_resync(Some("2026-09-15"), "2026-09-15"));
+        assert!(needs_resync(Some("2026-09-14"), "2026-09-15"));
+        assert!(needs_resync(None, "2026-09-15"));
+    }
 }

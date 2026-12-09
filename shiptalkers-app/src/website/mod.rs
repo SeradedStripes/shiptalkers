@@ -672,10 +672,7 @@ async fn fetch_rank_window(ch: &PgPool, inner: &str, lo: u64, hi: u64) -> Vec<Ra
         .collect()
 }
 
-/// Fetches a ranked window for a board. No query returns the top 100; a
-/// numeric query jumps to that rank; anything else resolves an entity (user,
-/// channel, word) and jumps to its rank. Returns the rows plus an optional
-/// notice (e.g. no match found).
+/// Fetches a ranked board window, resolving a numeric rank or an entity name.
 #[allow(dead_code)]
 async fn ranked_window(
     ch: &PgPool,
@@ -721,11 +718,8 @@ async fn ranked_window(
 }
 
 fn resolve_user_sql(inner: &str, q: &str) -> String {
-    // LIKE is case-sensitive in PostgreSQL for lower() comparisons against a
-    // lowercased query it still matches case-insensitively in effect. Only
-    // users already on the board are candidates, so a similarly-named
-    // user without scores can't shadow the one that's actually ranked. Ties
-    // (duplicate display names) break by rank, so the highest-ranked match wins.
+    // Lowercased LIKE is effectively case-insensitive, and only ranked users are candidates.
+    // Ties (duplicate display names) break by rank.
     let eq = sql_escape(&q.to_lowercase());
     format!(
         "SELECT u.user_id AS id FROM users AS u \
@@ -852,9 +846,7 @@ async fn legacy_board_category(
             )
         }
         "combined" => {
-            // Slack Time seconds plus total Coding Time (minutes) converted to
-            // seconds, summed per user and ranked. Bots/deleted users are
-            // excluded before ranking so ranks stay gap-free.
+            // Slack Time plus Coding Time, per user; bots and deleted users are excluded.
             let inner = format!(
                 "SELECT user_id AS id, value, CAST(NULL AS BIGINT) AS extra, rank \
                  FROM ( \

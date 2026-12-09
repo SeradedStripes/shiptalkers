@@ -4,18 +4,14 @@ use ship_talkers::website::router;
 
 use axum::body::Body;
 use axum::http::Request;
-use ship_talkers_lib::sqlx::postgres::PgPoolOptions;
+use ship_talkers::sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
 fn dsn() -> &'static str {
     "postgres://ship_talkers:ship_talkers@localhost:5432/ship_talkers"
 }
 
-/// These routes run real queries against Postgres, so a lazy pool that never
-/// establishes a connection makes every DB-backed request block for the
-/// connect timeout (tens of seconds each). Probe reachability up front with a
-/// short timeout and skip the test when no Postgres is around, so `cargo test`
-/// stays fast on machines without a database.
+/// Probes Postgres reachability so DB-backed tests skip quickly when no database is available.
 async fn db_available() -> bool {
     let Ok(pool) = PgPoolOptions::new()
         .max_connections(1)

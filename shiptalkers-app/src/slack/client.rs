@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// Max 429/ratelimited retries before giving up on a request. Without a bound a
-/// persistently rate-limited token would spin forever now that channels have no
-/// wall-clock timeout.
+/// Max 429 retries, so a rate-limited token cannot spin forever.
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,11 +19,9 @@ pub struct SlackReaction {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SlackMessage {
-    /// Message author: the `user` field when present, else the `bot_id` for
-    /// classic-app/webhook messages that carry no user.
+    /// Message author (`user`, or `bot_id` for bot/webhook messages).
     pub user: String,
-    /// Display name for bot authors (from `username` / `bot_profile.name`), so
-    /// bots surfaced via the `bot_id` fallback can be stored with a real name.
+    /// Display name for bot authors.
     pub bot_name: Option<String>,
     pub text: String,
     pub ts: String,
@@ -376,10 +372,7 @@ impl SlackClient {
             .await
     }
 
-    /// Streams a channel's history page by page, invoking `on_page` for each
-    /// page as it arrives instead of buffering the whole channel in memory. The
-    /// scraper inserts each page immediately, so a full scrape of a huge channel
-    /// only ever holds one page (plus the per-thread buffers) at a time.
+    /// Streams a channel's history page by page instead of buffering it whole.
     pub async fn stream_channel_history<F>(
         &self,
         channel_id: &str,
@@ -414,8 +407,7 @@ impl SlackClient {
         .await
     }
 
-    /// Streams a thread's replies page by page, so a thread with thousands of
-    /// replies is never buffered whole.
+    /// Streams a thread's replies page by page, so a thread with thousands of replies is never buffered whole.
     pub async fn stream_thread_replies<F>(
         &self,
         channel_id: &str,
@@ -585,9 +577,7 @@ fn parse_message_page(resp: &serde_json::Value, channel_id: &str) -> Vec<SlackMe
         let Some(ts) = msg.get("ts").and_then(|v| v.as_str()) else {
             continue;
         };
-        // Classic-app and webhook bot messages carry `bot_id` but no `user`;
-        // fall back to the bot id so those messages (and threads rooted by
-        // them) are not dropped.
+        // Bot/webhook messages have `bot_id` but no `user`, so fall back to the bot id.
         let Some(user) = msg
             .get("user")
             .and_then(|v| v.as_str())
