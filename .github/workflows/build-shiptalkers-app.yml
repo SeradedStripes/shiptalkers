@@ -38,6 +38,7 @@ jobs:
           cache_scope: shiptalkers-app
 
       - name: Deploy to Coolify
+        if: false
         uses: SeradedStripes/coolify-deploy@v1.1
         with:
           coolify_url: 'https://coolify.kirze.de'
