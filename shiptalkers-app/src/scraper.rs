@@ -254,7 +254,7 @@ pub async fn run_scraper(
         let scrape_tokens = scrape_tokens(&settings);
         let list_pool =
             slack::SlackClientPool::new(scrape_tokens.clone(), request_delay, max_inflight);
-        // List and message passes have separate rate budgets, so run them in parallel
+        // List and message passes have separate rate budgets, so run them in parallel.
         let (list_result, _) = tokio::join!(
             full_fetch(&list_pool, &pool),
             scrape_all_messages(&settings, &pool, scrape_tokens)
@@ -314,8 +314,7 @@ async fn scrape_all_messages(
     scrape_messages(settings, pool, false, user_tokens).await;
 }
 
-/// Channel IDs never scraped, regardless of DONT_SCRAPE. Append here to
-/// permanently skip a channel without touching deployment config.
+/// Channel IDs always skipped, in addition to DONT_SCRAPE.
 const HARDCODED_DONT_SCRAPE: &[&str] = &["C0BUYMBQHT9"];
 
 async fn scrape_messages(
@@ -608,11 +607,8 @@ struct ShardCtx {
     assigned: Arc<Vec<usize>>,
 }
 
-/// Tracks the position of the incremental channel sweep across passes so the
-/// next pass continues where the last one left off instead of restarting at the
-/// start of the channel list. The resume point is persisted to `scrape_sweep`;
-/// when a full pass reaches the end the cursor is cleared so the next pass
-/// starts fresh.
+/// Tracks incremental sweep progress so each pass resumes where the last left off.
+/// Persisted to `scrape_sweep` and cleared when a full pass finishes.
 #[derive(Clone)]
 struct ScrapeSweep {
     pool: sqlx::PgPool,
@@ -633,8 +629,7 @@ impl ScrapeSweep {
         }
     }
 
-    /// Records a completed channel index and advances the contiguous resume point,
-    /// Only advances past channels that have actually finished so a slow channel is never skipped.
+    /// Advances the contiguous resume point past completed channels.
     async fn note_done(&self, idx: usize) {
         {
             let mut done = self.done.lock().unwrap();
@@ -665,7 +660,7 @@ impl ScrapeSweep {
         }
     }
 
-    /// Ensures a completed pass clears the cursor
+    /// Clears the cursor once every channel has finished.
     async fn finish(&self) {
         if self.expected.load(Ordering::Relaxed) >= self.channels.len()
             && let Err(e) = db::postgres_db::clear_sweep_resume(&self.pool).await

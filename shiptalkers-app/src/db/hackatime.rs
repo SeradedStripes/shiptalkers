@@ -53,11 +53,8 @@ pub async fn fetch_hackatime_me(
     Ok(me.slack_id)
 }
 
-/// Fetches coding spans for a Slack user from hackatime over the
-/// `[start_date, end_date)` window. The endpoint is keyed by Slack UID;
-/// One request covers the whole window, so a full-history backfill is a single
-/// call. A 403 means public stats are disabled (only reachable on the
-/// unauthenticated path) and a 404 means no hackatime account exists for this Slack UID
+/// Fetches coding spans for a Slack user over `[start_date, end_date)`.
+/// A 403 means public stats are disabled and a 404 means no account exists for this Slack UID.
 pub async fn fetch_coding_spans(
     client: &reqwest::Client,
     slack_uid: &str,
@@ -105,7 +102,7 @@ pub async fn claim_spans_request(
     Ok(request_count.is_some())
 }
 
-/// Seconds of a coding span (`start_ts` unix seconds + `duration` seconds) that fall inside the range `[range_start, range_end)` (unix seconds; `None` means unbounded).
+/// Seconds of a span that fall inside `[range_start, range_end)` (`None` is unbounded).
 pub fn span_overlap_seconds(
     start_ts: u64,
     duration: u64,
@@ -140,8 +137,7 @@ pub fn today_utc() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// UTC date `days` days after today, e.g. the end boundary for an all-time
-/// hackatime total: tomorrow at midnight includes everything up to now.
+/// UTC date `days` days from today, used for backfill boundaries.
 pub fn days_from_now(days: i64) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -156,8 +152,7 @@ pub fn date_days_ago(days: u64) -> String {
     days_from_now(-(days as i64))
 }
 
-/// UTC date `days` days after the given `YYYY-MM-DD` date, e.g. the start of an
-/// incremental hackatime window one day before the last sync.
+/// UTC date `days` days after `date`, used for incremental windows.
 pub fn date_plus_days(date: &str, days: i64) -> Option<String> {
     let (y, m, d) = parse_iso_date(date)?;
     let day = days_from_civil(y, m, d) + days;
@@ -367,7 +362,7 @@ pub async fn is_hackatime_connected(
     pool: &PgPool,
     slack_id: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    // Only rows with a real token count as connected; the sync-state rows kept for public-only / private / no-account users must not hide the connect
+    // Only rows with a real token count as connected, not sync-state placeholders.
     let row: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM hackatime_connections \
          WHERE slack_id = $1 AND access_token != ''",
@@ -397,7 +392,7 @@ pub enum SyncFailure {
     NoAccount,
     /// The remote service asked callers to wait before retrying.
     RateLimited,
-    /// Transient failure
+    /// Transient failure.
     Message(String),
     /// The process-wide daily request budget is exhausted.
     BudgetExhausted,

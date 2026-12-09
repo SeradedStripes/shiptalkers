@@ -183,8 +183,7 @@ pub async fn exchange_hackatime_code(
     Ok(token.access_token)
 }
 
-// Re-exports of the hackatime fetch/date helpers used by the app's OAuth flow and span-overlap tests.
-// The bot card uses them too.
+// Re-exports of the hackatime helpers used by the OAuth flow, bot card, and tests.
 pub use crate::db::hackatime::{
     civil_from_days, date_plus_days, fetch_hackatime_me, span_overlap_seconds,
 };

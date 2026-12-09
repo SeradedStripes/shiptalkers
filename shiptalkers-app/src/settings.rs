@@ -44,9 +44,7 @@ fn default_value(key: &str) -> &str {
     }
 }
 
-/// Keys that hold comma-separated lists. These also accept numbered variants
-/// (`SLACK_BOT_TOKENS_1`, `SLACK_BOT_TOKENS_2`, ...) so long tokens can be
-/// added as short separate lines instead of one giant line.
+/// Keys that hold comma-separated lists and accept numbered variants.
 const LIST_KEYS: &[&str] = &[
     "SHIPTALKERS_ADMIN_SLACKID",
     "SLACK_APP_TOKENS",
@@ -55,8 +53,7 @@ const LIST_KEYS: &[&str] = &[
 ];
 const MAX_LIST_VARIANTS: u32 = 64;
 
-/// Settings read from environment variables at startup, with defaults for keys
-/// that are unset. All subsystems read their knobs from here.
+/// Settings read from the environment at startup, with defaults for unset keys.
 #[derive(Clone)]
 pub struct RuntimeSettings {
     inner: Arc<RwLock<HashMap<String, String>>>,
