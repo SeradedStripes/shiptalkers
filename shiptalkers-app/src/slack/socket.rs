@@ -314,6 +314,8 @@ const OPT_OUT_CONFIRMATION: &str = "Are you sure you want to opt out? This perma
 const OPT_OUT_SUCCESS: &str = "Opted out successfully";
 const OUTPUT_LINK: &str =
     "https://hackclub.enterprise.slack.com/archives/C07TCQ45NTS/p1790691255153049";
+const YSWS_LINK: &str =
+    "<https://hackclub.enterprise.slack.com/archives/C0CNDCYMPAL|Super Cool Rust YSWS>";
 const PENDING_OPT_OUT_TTL_SECS: i64 = 600;
 
 static PENDING_OPT_OUTS: OnceLock<Mutex<HashMap<(String, String), (String, i64)>>> =
@@ -768,6 +770,10 @@ async fn handle_message(
         if let Err(e) = post_message(client, &bot_token, &msg.channel, &msg.ts, &notice).await {
             tracing::error!("Stats bot: failed to post Hackatime link prompt: {}", e);
         }
+    }
+
+    if let Err(e) = post_message(client, &bot_token, &msg.channel, &msg.ts, YSWS_LINK).await {
+        tracing::error!("Stats bot: failed to post YSWS link: {}", e);
     }
 }
 
