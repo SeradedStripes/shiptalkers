@@ -1,26 +1,12 @@
-//! Slack Time sessionizer for Top Talkers ranking, the per-user Slack Time report,
-//! and the Slack stats bot card. Slack Time is the sessionized active time
-//! (`user_scores.total_time`): the sessionizer credits typing time (each session's
-//! first message: `chars / 5` plus a 10s reading overhead) and every in-session
-//! gap, so edit the constants below to change how Slack Time is calculated
-//! everywhere.
+//! Slack Time sessionizer used by ranking, reports, and the stats bot card.
 
-/// Sessionizer parameters shared by the SQL queries and the Rust reference
-/// in `sessionize`. Each SQL site injects these via named format args, so changing
-/// a value here updates production queries and the reference at once. The tests in
-/// `tests/sessionizer.rs` pin the exact semantics.
-///
-/// `SESSION_GAP_BOUNDARY_SECS` is the longest gap between consecutive messages that
-/// still belongs to the same session; `MESSAGE_TYPING_CHARS_PER_SEC` and
-/// `MESSAGE_READ_OVERHEAD_SECS` estimate how long the first message of a session
-/// took to produce; `SESSION_MAX_SECS` caps a single session's credit.
+/// Sessionizer parameters shared by the SQL queries and this reference implementation.
 pub const SESSION_GAP_BOUNDARY_SECS: u64 = 2100;
 pub const MESSAGE_TYPING_CHARS_PER_SEC: u64 = 5;
 pub const MESSAGE_READ_OVERHEAD_SECS: u64 = 10;
 pub const SESSION_MAX_SECS: u64 = 43200;
 
-/// Per-user metrics produced by `sessionize`, mirroring the sessionizer columns
-/// that `user_scores` stores.
+/// Per-user metrics produced by `sessionize`.
 pub struct SessionStats {
     pub total_seconds: u64,
     pub longest_seconds: u64,
@@ -28,19 +14,10 @@ pub struct SessionStats {
     pub day_count: u64,
 }
 
-/// Reference implementation of the Slack Time sessionizer. It matches the `WITH`
-/// sessionizer blocks in `recompute_user_scores_chunk`, `recompute_channel_scores_chunk`,
-/// and `query_slack_seconds` exactly, so the tests here double as the spec for the SQL.
+/// Reference implementation of the SQL sessionizer; the tests here are the spec.
 ///
-/// Input is `(timestamp_seconds, chars)` per message. Messages in the same second
-/// merge into one event (the SQL `GROUP BY` does the same). A gap longer than
-/// `SESSION_GAP_BOUNDARY_SECS` between consecutive events starts a new session.
-/// A session spans from its first event's timestamp to its last, and its first
-/// message's estimated production time (`chars / MESSAGE_TYPING_CHARS_PER_SEC` plus
-/// `MESSAGE_READ_OVERHEAD_SECS`) is added on top, since the user was typing before
-/// that first send. The credit is `min(end - start + first_duration, SESSION_MAX_SECS)`.
-/// `day_count` is the number of calendar days from the first session's start to the
-/// last session's start.
+/// Events are `(timestamp_seconds, chars)`.
+/// Each session's credit is its span plus the first message's typing and reading time, capped at `SESSION_MAX_SECS`.
 pub fn sessionize(events: &[(u64, u64)]) -> SessionStats {
     let mut events = events.to_vec();
     events.sort_unstable();

@@ -314,12 +314,14 @@ const OPT_OUT_CONFIRMATION: &str = "Are you sure you want to opt out? This perma
 const OPT_OUT_SUCCESS: &str = "Opted out successfully";
 const OUTPUT_LINK: &str =
     "https://hackclub.enterprise.slack.com/archives/C07TCQ45NTS/p1790691255153049";
+const YSWS_LINK: &str =
+    "<https://hackclub.enterprise.slack.com/archives/C0CNDCYMPAL|Super Cool Rust YSWS>";
 const PENDING_OPT_OUT_TTL_SECS: i64 = 600;
 
 static PENDING_OPT_OUTS: OnceLock<Mutex<HashMap<(String, String), (String, i64)>>> =
     OnceLock::new();
 
-/// Marks a (channel, ts) as handled. Returns true if this is the first time we have seen it, false for any redelivery. Prunes stale entries on insert.
+/// Marks a (channel, ts) as handled and returns whether it was new.
 fn mark_seen(seen: &Mutex<VecDeque<(String, String, i64)>>, channel: &str, ts: &str) -> bool {
     let now = now_unix();
     let mut guard = seen.lock().unwrap_or_else(|p| p.into_inner());
@@ -769,6 +771,10 @@ async fn handle_message(
             tracing::error!("Stats bot: failed to post Hackatime link prompt: {}", e);
         }
     }
+
+    if let Err(e) = post_message(client, &bot_token, &msg.channel, &msg.ts, YSWS_LINK).await {
+        tracing::error!("Stats bot: failed to post YSWS link: {}", e);
+    }
 }
 
 async fn query_stats(
@@ -875,11 +881,7 @@ async fn query_slack_seconds(pool: &sqlx::PgPool, user: &str, range: &TimeRange)
     }
 }
 
-/// Coding seconds for a user within the requested range, summed as the exact
-/// overlap of the `hackatime_spans` rows with the range (spans crossing the
-/// boundaries only count the part inside). The same query also reports whether
-/// the user has any span rows; when they have none (never synced), falls back
-/// to the all-time `total_minutes` so the card still shows a number.
+/// Sums a user's coding seconds in range, falling back to all-time `total_minutes` when they have no spans.
 async fn query_coding_seconds(
     pool: &sqlx::PgPool,
     user: &str,
@@ -934,9 +936,7 @@ async fn query_coding_seconds(
     }
 }
 
-/// Builds the SQL expression and bind values for the coding-overlap query.
-/// It also counts the user's span rows so callers can tell a never-synced user from a range with no overlap.
-/// The returned `sql` always ends with a final placeholder bound to the `slack_id`, which the caller must bind after the range values in `binds`.
+/// Builds the coding-overlap query, whose final placeholder is bound to the `slack_id`.
 pub fn build_coding_query(range: &TimeRange) -> (String, Vec<i64>) {
     let span_start = "start_ts";
     let span_end = "(start_ts + duration)";
@@ -1108,8 +1108,7 @@ async fn post_message(
     Ok(())
 }
 
-/// Extracts the first user ID from Slack mention syntax (`<@U123456>` or
-/// `<@U123456|display_name>`) in the message text.
+/// Extracts the first user ID from Slack mention syntax (`<@U123456>` or `<@U123456|display_name>`) in the message text.
 fn extract_mentioned_user(text: &str) -> Option<String> {
     let start = text.find("<@")?;
     let after_at = start + 2;

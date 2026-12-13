@@ -148,8 +148,7 @@ fn between_query_with_negative_timestamps() {
 
 #[test]
 fn sql_uses_start_ts_in_seconds_not_microseconds() {
-    // The original bug divided start_ts by 1_000_000 in the SQL.
-    // start_ts is stored as unix seconds in the DB.
+    // start_ts is stored as unix seconds, not microseconds.
     for range in [TimeRange::Since(100), TimeRange::Between(100, 200)] {
         let (sql, _) = build_coding_query(&range);
         assert!(
@@ -173,8 +172,7 @@ fn sql_uses_start_ts_in_seconds_not_microseconds() {
 
 #[test]
 fn range_queries_use_case_not_clickhouse_if() {
-    // ClickHouse's if() types the 0 literal as Int64 while the subtraction is
-    // UInt64, which sum() rejects; the Postgres port uses CASE ... ELSE 0 END.
+    // Postgres needs CASE ... ELSE 0 END; ClickHouse's if() mixed Int64 and UInt64.
     for range in [TimeRange::Since(100), TimeRange::Between(100, 200)] {
         let (sql, _) = build_coding_query(&range);
         assert!(
@@ -186,9 +184,7 @@ fn range_queries_use_case_not_clickhouse_if() {
 
 #[test]
 fn where_slack_id_is_always_last_placeholder() {
-    // The original bug bound user before the range values.
-    // The SQL must end with WHERE slack_id = $N, making it the final
-    // placeholder so the caller can bind range values first, user last.
+    // The final placeholder must be slack_id; bind range values first.
     for (i, range) in [
         TimeRange::AllTime,
         TimeRange::Since(100),
@@ -211,16 +207,14 @@ fn where_slack_id_is_always_last_placeholder() {
 
 #[test]
 fn bind_count_matches_expression_placeholders() {
-    // Range binds from build_coding_query cover every placeholder except the
-    // final WHERE slack_id = $N (which the caller binds separately as the user).
+    // Range binds cover every placeholder except the final slack_id.
     for range in [
         TimeRange::AllTime,
         TimeRange::Since(100),
         TimeRange::Between(100, 200),
     ] {
         let (sql, binds) = build_coding_query(&range);
-        // The highest placeholder number is reserved for slack_id; every
-        // number below it belongs to the range expression.
+        // The highest placeholder is slack_id; the rest belong to the range.
         let user_placeholder = max_placeholder(&sql);
         assert_eq!(
             binds.len() + 1,
@@ -233,10 +227,6 @@ fn bind_count_matches_expression_placeholders() {
 }
 
 // --- End-to-end: parse_time_range -> build_coding_query -> span_overlap_seconds ---
-// For each keyword, parse the range, build the SQL, then verify that
-// span_overlap_seconds (which mirrors the SQL logic) produces the expected
-// result. This tests that parse_time_range returns sane boundaries and that
-// the Rust overlap math matches the SQL semantics.
 
 const NOW: i64 = 1_787_040_000; // 2026-08-18 00:00 UTC
 

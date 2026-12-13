@@ -8,15 +8,10 @@ WORKDIR /app
 
 CMD ["cargo", "watch", "-w", "shiptalkers-app/src", "-x", "run"]
 
-# ---------------------------------------------------------------------------
-# Production build. The default target is the `runtime` stage, so a plain
-# `docker build .` / the CI workflow produce the production image.
+# ---
+# Production build, the default target.
 # Build from the workspace root so the root Cargo.lock is the single lock.
-#
-# Dependency caching is done with cargo-chef: `prepare` distills the
-# workspace into recipe.json (only changes when manifests change), and
-# `cook` compiles all dependencies in a layer that stays cached while
-# source edits flow through.
+# Dependencies are cached with cargo-chef; `prepare` changes only when manifests do.
 
 FROM lukemathwalker/cargo-chef:latest-rust-1.95.0-alpine3.22 AS chef
 

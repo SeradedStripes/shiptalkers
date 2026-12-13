@@ -820,7 +820,7 @@ impl AuthDb {
     }
 }
 
-/// A stored API key's public metadata. The secret itself is never persisted.
+/// Public metadata for a stored API key; the secret itself is never persisted.
 #[derive(Clone, Serialize)]
 pub struct ApiKeyRow {
     pub key_id: String,
@@ -913,9 +913,8 @@ pub struct ApiGrantRow {
 }
 
 impl AuthDb {
-    /// Grants the grantor's data to `key_id`, creating the row when the key
-    /// exists. Refreshing the timestamp for an existing grant is a no-op.
-    /// Returns false when the key does not exist.
+    /// Grants the grantor's data to `key_id` when the key exists.
+    /// Refreshing an existing grant is a no-op, and a missing key returns false.
     pub async fn create_grant(
         &self,
         grantor_id: &str,
@@ -1235,8 +1234,7 @@ pub async fn get_user_ids_without_pfp(
     Ok(rows)
 }
 
-// Non-bot, non-deleted users missing their full-name/handle fields, so the users.list sync re-fetches them even if Slack's `updated` timestamp hasn't moved
-// (e.g. right after the split of display_name into separate fields).
+// Users missing profile fields, so the sync re-fetches them even if `updated` is unchanged.
 pub async fn get_user_ids_missing_profile(
     pool: &PgPool,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -1575,9 +1573,7 @@ pub async fn get_max_thread_reply_ts(
     Ok(row.flatten().map(|v| v.max(0) as u64))
 }
 
-/// All distinct thread root timestamps stored for a channel. Used by the
-/// thread-reply recovery pass to re-fetch threads whose first-scrape thread
-/// phase was interrupted, since their roots are older than the rescan window.
+/// Distinct thread roots for a channel, used by the thread-reply recovery pass.
 pub async fn get_thread_roots(
     pool: &PgPool,
     channel_id: &str,
@@ -1595,7 +1591,7 @@ pub async fn get_thread_roots(
         .collect())
 }
 
-/// The channel id where the incremental sweep should resume. Empty means a fresh sweep from the start of the channel list.
+/// The channel id to resume the incremental sweep from.
 pub async fn get_sweep_resume(pool: &PgPool) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let row: Option<String> =
         sqlx::query_scalar("SELECT resume_channel FROM scrape_sweep WHERE id = 1")
