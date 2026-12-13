@@ -10,6 +10,8 @@ Are you a real maker or is it all just shiptalk?
 Drop a message in the [#ship-talkers](https://hackclub.enterprise.slack.com/archives/C07TCQ45NTS) channel to find out.
 Website: [here](https://shiptalkers.kirze.de/)
 
+**NOTE: Ship Talkers is busy rescraping right now so db size on the main page is currently innacurate and will increase a lot**
+
 ## How it works
 
 The scraper uses Slack bot and user tokens to collect messages, threads, users, channels, reactions, and profile data.
