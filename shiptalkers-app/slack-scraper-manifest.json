@@ -1,0 +1,32 @@
+{
+  "display_information": {
+    "name": "seraded-random",
+    "description": "Random bot",
+    "background_color": "#000000"
+  },
+  "features": {
+    "bot_user": {
+      "display_name": "Seraded Random",
+      "always_online": false
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "channels:read",
+        "channels:history"
+      ],
+      "user": [
+        "channels:read",
+        "channels:history"
+      ]
+    },
+    "pkce_enabled": false
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false,
+    "is_mcp_enabled": false
+  }
+}
