@@ -313,7 +313,7 @@ const HACKATIME_LINK_PROMPT: &str = "No Hackatime coding time found for this ran
 const OPT_OUT_CONFIRMATION: &str = "Are you sure you want to opt out? This permanently deletes your Ship Talkers data, and there is no going back: you will never be able to opt in again. Respond \"yes\" to confirm.";
 const OPT_OUT_SUCCESS: &str = "Opted out successfully";
 const OUTPUT_LINK: &str =
-    "https://hackclub.enterprise.slack.com/archives/C07TCQ45NTS/p1790691255153049";
+    "<https://hackclub.enterprise.slack.com/archives/C07TCQ45NTS/p1790691255153049|output?>";
 const YSWS_LINK: &str =
     "<https://hackclub.enterprise.slack.com/archives/C0CNDCYMPAL|Super Cool Rust YSWS>";
 const PENDING_OPT_OUT_TTL_SECS: i64 = 600;
@@ -546,6 +546,22 @@ async fn handle_message(
     if msg.user.is_none() || msg.text.is_none() {
         return;
     }
+
+    // Easter egg: reply before admin, opt-out, and consent work.
+    if msg
+        .text
+        .as_deref()
+        .is_some_and(|text| text.trim().eq_ignore_ascii_case("output"))
+    {
+        if let Some(bot_token) = settings.get_list("SLACK_BOT_TOKENS").first().cloned()
+            && let Err(e) =
+                post_message(client, &bot_token, &msg.channel, &msg.ts, OUTPUT_LINK).await
+        {
+            tracing::error!("Stats bot: failed to post output link: {}", e);
+        }
+        return;
+    }
+
     if let Some(thread_ts) = &msg.thread_ts
         && thread_ts != &msg.ts
         && !pending_opt_out_owner(&msg.channel, thread_ts)
@@ -618,16 +634,6 @@ async fn handle_message(
             }
             Ok(false) => tracing::debug!("Slack user {} was already opted out", sender),
             Err(e) => tracing::error!("Failed to opt out Slack user {}: {}", sender, e),
-        }
-        return;
-    }
-
-    if text.trim().eq_ignore_ascii_case("output") {
-        if let Some(bot_token) = settings.get_list("SLACK_BOT_TOKENS").first().cloned()
-            && let Err(e) =
-                post_message(client, &bot_token, &msg.channel, &msg.ts, OUTPUT_LINK).await
-        {
-            tracing::error!("Stats bot: failed to post output link: {}", e);
         }
         return;
     }
