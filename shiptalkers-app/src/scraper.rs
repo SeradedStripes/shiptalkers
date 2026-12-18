@@ -103,60 +103,29 @@ pub fn insert_page(
 }
 
 pub async fn sync_users(slack_pool: &slack::SlackClientPool, pool: &sqlx::PgPool) -> bool {
-    let existing = match db::postgres_db::get_user_updates(pool).await {
+    let existing = match db::postgres_db::get_existing_users(pool).await {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!("Failed to get stored user updates: {}", e);
+            tracing::warn!("Failed to get stored users: {}", e);
             return false;
         }
     };
-    let missing_pfps: std::collections::HashSet<String> =
-        match db::postgres_db::get_user_ids_without_pfp(pool).await {
-            Ok(ids) => ids.into_iter().collect(),
-            Err(e) => {
-                tracing::warn!("Failed to get users missing pfps: {}", e);
-                std::collections::HashSet::new()
-            }
-        };
-    let missing_profiles: std::collections::HashSet<String> =
-        match db::postgres_db::get_user_ids_missing_profile(pool).await {
-            Ok(ids) => ids.into_iter().collect(),
-            Err(e) => {
-                tracing::warn!("Failed to get users missing profiles: {}", e);
-                std::collections::HashSet::new()
-            }
-        };
     tracing::info!(
-        "Syncing users from Slack ({} already stored, {} missing pfps, {} missing profiles)",
-        existing.len(),
-        missing_pfps.len(),
-        missing_profiles.len()
+        "Syncing users from Slack ({} already stored)",
+        existing.len()
     );
     let existing = Arc::new(existing);
-    let missing_pfps = Arc::new(missing_pfps);
-    let missing_profiles = Arc::new(missing_profiles);
     let changed_total = Arc::new(AtomicU64::new(0));
     let result = slack_pool
         .fetch_users(|batch| {
             let pool = pool.clone();
             let existing = existing.clone();
-            let missing_pfps = missing_pfps.clone();
-            let missing_profiles = missing_profiles.clone();
             let changed_total = changed_total.clone();
             Box::pin(async move {
+                // Compare every field.
+                // Slack does not always bump `updated` when a profile field changes.
                 let changed: Vec<db::postgres_db::SlackUserRow> = batch
                     .into_iter()
-                    .filter(|u| {
-                        u.is_deleted
-                            || match existing.get(&u.id) {
-                                Some(prev) => {
-                                    *prev < u.updated
-                                        || missing_pfps.contains(&u.id)
-                                        || missing_profiles.contains(&u.id)
-                                }
-                                None => true,
-                            }
-                    })
                     .map(|u| db::postgres_db::SlackUserRow {
                         user_id: u.id,
                         merged_name: if !u.display_name.is_empty() {
@@ -185,6 +154,7 @@ pub async fn sync_users(slack_pool: &slack::SlackClientPool, pool: &sqlx::PgPool
                         is_restricted: u.is_restricted as u8,
                         is_app_user: u.is_app_user as u8,
                     })
+                    .filter(|row| existing.get(&row.user_id) != Some(row))
                     .collect();
                 if changed.is_empty() {
                     return;

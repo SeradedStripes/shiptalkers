@@ -22,7 +22,7 @@ pub struct SlackChannelRow {
     pub created_at: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SlackUserRow {
     pub user_id: String,
     pub merged_name: String,
@@ -1213,39 +1213,45 @@ pub async fn get_known_channel_ids(
     Ok(rows)
 }
 
-pub async fn get_user_updates(
+pub async fn get_existing_users(
     pool: &PgPool,
-) -> Result<HashMap<String, u64>, Box<dyn std::error::Error>> {
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT user_id, updated FROM users")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, updated)| (id, updated as u64))
-        .collect())
-}
-
-pub async fn get_user_ids_without_pfp(
-    pool: &PgPool,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT user_id FROM users WHERE pfp = ''")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
-}
-
-// Users missing profile fields, so the sync re-fetches them even if `updated` is unchanged.
-pub async fn get_user_ids_missing_profile(
-    pool: &PgPool,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT user_id FROM users \
-         WHERE is_bot = 0 AND is_deleted = 0 \
-           AND (real_name = '' OR username = '')",
+) -> Result<HashMap<String, SlackUserRow>, Box<dyn std::error::Error>> {
+    let rows = sqlx::query(
+        "SELECT user_id, merged_name, display_name, real_name, username, email, \
+         title, status_text, status_emoji, tz, tz_label, locale, pfp, updated, \
+         is_bot, is_deleted, is_admin, is_owner, is_restricted, is_app_user \
+         FROM users",
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let user = SlackUserRow {
+                user_id: row.get("user_id"),
+                merged_name: row.get("merged_name"),
+                display_name: row.get("display_name"),
+                real_name: row.get("real_name"),
+                username: row.get("username"),
+                email: row.get("email"),
+                title: row.get("title"),
+                status_text: row.get("status_text"),
+                status_emoji: row.get("status_emoji"),
+                tz: row.get("tz"),
+                tz_label: row.get("tz_label"),
+                locale: row.get("locale"),
+                pfp: row.get("pfp"),
+                updated: row.get::<i64, _>("updated").max(0) as u64,
+                is_bot: u8::from(row.get::<i16, _>("is_bot") != 0),
+                is_deleted: u8::from(row.get::<i16, _>("is_deleted") != 0),
+                is_admin: u8::from(row.get::<i16, _>("is_admin") != 0),
+                is_owner: u8::from(row.get::<i16, _>("is_owner") != 0),
+                is_restricted: u8::from(row.get::<i16, _>("is_restricted") != 0),
+                is_app_user: u8::from(row.get::<i16, _>("is_app_user") != 0),
+            };
+            (user.user_id.clone(), user)
+        })
+        .collect())
 }
 
 pub async fn get_max_message_ts(

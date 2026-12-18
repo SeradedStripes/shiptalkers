@@ -148,7 +148,7 @@ fn spawn_scraper(pool: ship_talkers::sqlx::PgPool, settings: settings::RuntimeSe
                     settings.get_u64("SLACK_MAX_INFLIGHT") as usize,
                 );
                 let ok = scraper::sync_users(&slack_pool, &pool).await;
-                let wait = if ok { 7200 } else { 300 };
+                let wait = if ok { 60 * 60 } else { 300 };
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         });
