@@ -133,6 +133,25 @@ async fn run_socket(
     let client = Client::new();
     let mut failures = 0u32;
 
+    // Keep one pooled connection warm for chat.postMessage.
+    // This avoids a fresh TCP and TLS handshake on the next reply.
+    if let Some(bot_token) = settings.get_list("SLACK_BOT_TOKENS").first().cloned() {
+        let warm_client = client.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok(resp) = warm_client
+                    .get("https://slack.com/api/auth.test")
+                    .header("Authorization", format!("Bearer {bot_token}"))
+                    .send()
+                    .await
+                {
+                    let _ = resp.bytes().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    }
+
     // Track recently-processed (channel, ts) so an event Slack redelivers is only handled once.
     let seen: Arc<Mutex<VecDeque<(String, String, i64)>>> = Arc::new(Mutex::new(VecDeque::new()));
 
