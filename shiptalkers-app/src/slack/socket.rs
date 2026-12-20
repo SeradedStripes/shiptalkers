@@ -130,7 +130,10 @@ async fn run_socket(
     pool: sqlx::PgPool,
     settings: RuntimeSettings,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let client = Client::new();
+    // A timeout stops a stalled request from hanging silently forever.
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
     let mut failures = 0u32;
 
     // Keep one pooled connection warm for chat.postMessage.
@@ -1024,12 +1027,39 @@ async fn user_display_name(pool: &sqlx::PgPool, user: &str) -> (String, bool) {
     }
 }
 
+/// Upload URLs are single use, so a retry restarts the whole sequence.
+const UPLOAD_ATTEMPTS: u32 = 3;
+
 async fn upload_image(
     client: &Client,
     bot_token: &str,
     channel: &str,
     thread_ts: &str,
     png: Vec<u8>,
+    user_page_url: &str,
+) -> Result<(), String> {
+    let mut last_error = String::new();
+    for attempt in 1..=UPLOAD_ATTEMPTS {
+        match upload_image_once(client, bot_token, channel, thread_ts, &png, user_page_url).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    "Stats image upload attempt {attempt}/{UPLOAD_ATTEMPTS} failed: {e}"
+                );
+                last_error = e;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn upload_image_once(
+    client: &Client,
+    bot_token: &str,
+    channel: &str,
+    thread_ts: &str,
+    png: &[u8],
     user_page_url: &str,
 ) -> Result<(), String> {
     let response = client
@@ -1060,10 +1090,14 @@ async fn upload_image(
     let response = client
         .post(&upload_url)
         .header("Content-Type", "application/octet-stream")
-        .body(png)
+        .body(png.to_vec())
         .send()
         .await
         .map_err(|e| format!("failed to upload file to upload URL: {e}"))?;
+    // A followed redirect would drop the body and still return 200.
+    if response.url().as_str() != upload_url {
+        return Err(format!("file upload was redirected to {}", response.url()));
+    }
     if !response.status().is_success() {
         return Err(format!(
             "file upload to upload URL failed ({})",
